@@ -27,20 +27,6 @@ jobs:
           path: an758x-factory-windows-x86_64.zip
           if-no-files-found: error
 
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Package
-        run: tar -C target/release -czf an758x-factory-macos.tar.gz an758x-factory
-      - uses: actions/upload-artifact@v4
-        with:
-          name: an758x-factory-macos
-          path: an758x-factory-macos.tar.gz
-          if-no-files-found: error
-
   linux:
     runs-on: ubuntu-24.04
     steps:
@@ -70,7 +56,6 @@ jobs:
     name: Publish Release
     needs:
       - windows
-      - macos
       - linux
     runs-on: ubuntu-24.04
     # 任何触发类型都发布：手动 -> Latest，其余(push/PR) -> nightly
