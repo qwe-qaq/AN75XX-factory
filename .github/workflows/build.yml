@@ -1,99 +1,113 @@
-name: Build an758x-factory
+name: Build project
 
 on:
   push:
-  pull_request:
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BIN: an758x-factory
+
 jobs:
-  windows:
-    runs-on: windows-latest
+  # 日常 push 只跑这两个，不再申请 macOS runner
+  build-native:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+            ext: .exe
+            features: ''
+          - os: ubuntu-latest
+            label: Linux
+            ext: ''
+            features: '--features linux-x11'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Package
-        run: Compress-Archive -Path target/release/an758x-factory.exe -DestinationPath an758x-factory-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: an758x-factory-windows-x86_64
-          path: an758x-factory-windows-x86_64.zip
-          if-no-files-found: error
-
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Package
-        run: tar -C target/release -czf an758x-factory-macos.tar.gz an758x-factory
-      - uses: actions/upload-artifact@v4
-        with:
-          name: an758x-factory-macos
-          path: an758x-factory-macos.tar.gz
-          if-no-files-found: error
-
-  linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # glow dlopens libGL; rfd's Linux backend needs no GTK headers at build time.
-      - name: Install build tools
+      # README 指定的 X11 后端依赖，缺了 Linux job 编不过/跑不起来
+      - name: Linux deps
+        if: matrix.label == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libx11-dev libxkbcommon-dev pkg-config
-      - name: Build
-        # eframe default-features=false leaves Linux with NO windowing backend;
-        # linux-x11 (eframe/x11) supplies it, exactly like upstream CI.
-        run: cargo build --release --features linux-x11
-      - name: Package
+          sudo apt-get install -y build-essential libx11-dev libxkbcommon-dev pkg-config \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libspeechd-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked ${{ matrix.features }}
+      - name: Pack
+        shell: bash
         run: |
-          cp target/release/an758x-factory an758x-factory-x86_64-linux
-          tar -czf an758x-factory-x86_64-linux.tar.gz an758x-factory-x86_64-linux
+          mkdir -p dist
+          tar -czf "dist/${BIN}-${{ matrix.label }}.tar.gz" \
+            -C target/release "${BIN}${{ matrix.ext }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: an758x-factory-linux-x86_64
-          path: an758x-factory-x86_64-linux.tar.gz
-          if-no-files-found: error
+          name: native-${{ matrix.label }}
+          path: dist/*
 
-  release:
+  # 发版 / 手动触发才用真 macOS runner，绕开「排队约 15 分钟被平台取消」
+  build-macos:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    name: Build macOS
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      # eframe/winit 的 GUI 必须包成 .app，裸 Mach-O 双击会有菜单栏无响应等问题
+      - name: Assemble .app
+        env:
+          APP: AN758X Factory.app
+        run: |
+          mkdir -p "dist/${APP}/Contents/MacOS" "dist/${APP}/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/${BIN}" "dist/${APP}/Contents/MacOS/${BIN}"
+          chmod +x "dist/${APP}/Contents/MacOS/${BIN}"
+          cat > "dist/${APP}/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>an758x-factory</string>
+  <key>CFBundleIdentifier</key><string>local.an758x.factory</string>
+  <key>CFBundleName</key><string>AN758X Factory</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict></plist>
+EOF
+          # 未做 Developer ID 签名与公证，浏览器下载会被 Gatekeeper 拦
+          cd dist && zip -qry "${BIN}-macos-${{ matrix.target }}.zip" "${APP}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/*.zip
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-native, build-macos]
+    runs-on: ubuntu-latest
     name: Publish Release
-    needs:
-      - windows
-      - macos
-      - linux
-    runs-on: ubuntu-24.04
-    # 任何触发类型都发布：手动 -> Latest，其余(push/PR) -> nightly
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: dist
+          path: artifacts
           merge-multiple: true
-
-      - name: Show files
-        run: ls -lh dist
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && 'Latest' || 'nightly' }}
-          name: ${{ github.event_name == 'workflow_dispatch' && 'Latest' || 'nightly' }}
-          prerelease: ${{ github.event_name != 'workflow_dispatch' }}
-          make_latest: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
-          generate_release_notes: true
-          overwrite_files: true
-          files: |
-            dist/**
+          files: artifacts/*
+          fail_on_unmatched_files: true
