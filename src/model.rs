@@ -189,6 +189,7 @@ pub struct Factory {
     pub pon_downlink_cal: Vec<u8>,
     /// `/bosa/` 下的三个 u16 标量。
     pub pon_downlink_flags: PonDownlinkFlags,
+    pub fpga_firmware: Option<crate::fpga::Firmware>,
 }
 
 impl Factory {
@@ -200,6 +201,7 @@ impl Factory {
             wifi_eeprom: vec![0xff; WIFI_EEPROM_SIZE],
             pon_downlink_cal: vec![0xff; PON_DOWNLINK_CAL_SIZE],
             pon_downlink_flags: PonDownlinkFlags::default(),
+            fpga_firmware: None,
         }
     }
 
@@ -316,6 +318,10 @@ impl Factory {
             C_PON_DOWNLINK_CAL_OFFSET,
             C_PON_DOWNLINK_FLAGS_OFFSET,
         );
+
+        if let Some(firmware) = &self.fpga_firmware {
+            firmware.write_to(&mut img);
+        }
 
         img
     }

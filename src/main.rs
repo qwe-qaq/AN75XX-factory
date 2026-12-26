@@ -14,9 +14,11 @@
 
 mod an4475;
 mod font;
+mod fpga;
 mod hl202;
 mod import;
 mod model;
+mod rootfs;
 
 use an4475::{An4475, AN_SN_SIZE};
 use eframe::egui;
@@ -191,7 +193,16 @@ impl Editor {
     /// import with 0xFF would silently undo it. Only a dump that actually
     /// carries downlink bytes is allowed to replace them.
     fn open_factory(&mut self, bytes: &[u8], name: &str) {
-        let mut parsed = import::parse_factory_volume(bytes);
+        let mut parsed = match import::parse_factory_volume(bytes) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.msg = format!("打开失败: {e}");
+                return;
+            }
+        };
+        if !bytes.starts_with(&model::COMPACT_MAGIC) {
+            parsed.fpga_firmware = self.factory.fpga_firmware.take();
+        }
         let parsed_has_downlink = parsed.pon_downlink_cal.iter().any(|&b| b != 0xff);
         if !parsed_has_downlink {
             // Preserve whatever mtd13 gave us.
@@ -222,6 +233,22 @@ impl Editor {
             None => {
                 self.msg = format!("已打开: {name} · 但未找到 /bosa/ 校准表（不是 mtd13？）");
             }
+        }
+    }
+
+    /// Import only the firmware; preserve all already loaded factory fields.
+    fn open_rootfs(&mut self, bytes: &[u8], name: &str) {
+        match rootfs::extract_firmware(bytes) {
+            Ok(fw) => {
+                let raw_len = fw.raw_len();
+                let compressed_len = fw.compressed_len();
+                self.factory.fpga_firmware = Some(fw);
+                if self.kind != Kind::Hm2004 {
+                    self.switch_kind(Kind::Hm2004);
+                }
+                self.msg = format!("已从原厂 rootfs 导入下行光固件: {name} · {raw_len} 字节 · gzip {compressed_len} 字节");
+            }
+            Err(e) => self.msg = format!("原厂 rootfs 导入失败: {e}"),
         }
     }
 
@@ -296,7 +323,9 @@ impl Editor {
         // 而它唯一的卷 fhdata 本身又是 UBIFS —— `looks_like_mtd13`（长度≥mtd13
         // 且以 UBI# 开头）会把 25 MiB 的 mtd9 直接认成 mtd13，然后报
         // “未找到 /bosa/ 校准表”。用卷名 `fhdata` 先把它挑出来。
-        if an4475::is_compact(bytes) || an4475::looks_like_volume(bytes) {
+        if rootfs::looks_like_rootfs(bytes) {
+            self.open_rootfs(bytes, name);
+        } else if an4475::is_compact(bytes) || an4475::looks_like_volume(bytes) {
             self.open_an(bytes, name);
         } else if import::looks_like_mtd13(bytes) {
             self.open_downlink(bytes, name);
@@ -490,6 +519,14 @@ impl eframe::App for Editor {
                                 }
                             }
                         }
+                        if ui.button("打开原厂 rootfs (mtd3)").clicked() {
+                            if let Some(p) = FileDialog::new().add_filter("bin", &["bin"]).pick_file() {
+                                match std::fs::read(&p) {
+                                    Ok(b) => self.open_rootfs(&b, &p.display().to_string()),
+                                    Err(e) => self.msg = format!("读取失败: {e}"),
+                                }
+                            }
+                        }
                     }
                     Kind::Hl202 => {
                         if ui.button("打开 mtd12").clicked() {
@@ -523,6 +560,10 @@ impl eframe::App for Editor {
                 match self.kind {
                     Kind::Hm2004 => {
                         if ui.button("保存真实布局").clicked() {
+                            if self.factory.fpga_firmware.is_some() {
+                                self.msg = "真实布局不支持嵌入下行光固件；请保存 1 MiB 镜像，或先清空固件".into();
+                                return;
+                            }
                             self.apply_to_factory();
                             let img = self.factory.encode();
                             self.save_image(img, "factory-h3c-layout.bin");
@@ -689,8 +730,52 @@ impl Editor {
             &mut self.msg,
         );
 
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("下行光固件（仅 1 MiB 镜像）");
+                match &self.factory.fpga_firmware {
+                    Some(fw) => { ui.weak(format!("原始 {} 字节 · gzip {} 字节", fw.raw_len(), fw.compressed_len())); }
+                    None => { ui.weak("未设置"); }
+                }
+                if ui.button("导入…").clicked() {
+                    if let Some(p) = FileDialog::new().pick_file() {
+                        let result = (|| {
+                            let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+                            if meta.len() == 0 || meta.len() > fpga::RAW_LIMIT as u64 {
+                                return Err(format!("固件长度必须为 1..={} 字节", fpga::RAW_LIMIT));
+                            }
+                            let raw = std::fs::read(&p).map_err(|e| e.to_string())?;
+                            fpga::Firmware::from_raw(&raw)
+                        })();
+                        match result {
+                            Ok(fw) => {
+                                self.msg = format!("已载入下行光固件: {} · gzip {} 字节", p.display(), fw.compressed_len());
+                                self.factory.fpga_firmware = Some(fw);
+                            }
+                            Err(e) => self.msg = format!("固件导入失败: {e}"),
+                        }
+                    }
+                }
+                if ui.button("导出…").clicked() {
+                    if let Some(fw) = &self.factory.fpga_firmware {
+                        match fw.decompress() {
+                            Ok(raw) => self.save_image(raw, "FTTR_TOP.sbit"),
+                            Err(e) => self.msg = format!("固件导出失败: {e}"),
+                        }
+                    } else {
+                        self.msg = "未载入下行光固件".into();
+                    }
+                }
+                if ui.button("清空").clicked() {
+                    self.factory.fpga_firmware = None;
+                    self.msg = "已清空下行光固件".into();
+                }
+            });
+        });
+
         ui.add_space(8.0);
         ui.weak("出厂校准分散在两个分区：上行/身份/EEPROM 在 mtd14（reservearea），下行 PON 口校准在 mtd13（UBIFS）。两个文件可任意顺序打开，互不覆盖。");
+        ui.weak("下行光固件也可从原厂 rootfs（常见为 mtd3）导入；不会覆盖身份和校准数据。");
         ui.weak("导出为演示镜像（不含 UBI 元数据、不重压缩 ctromfile），不可直接刷写 NAND。");
         ui.weak("真实偏移: SN@0x14102c · magic@0x140000 · AL-MAC@gzip 0x80000 · 上行校准@0x1c0400 · 下行校准@0x1c1000 · EEPROM@0x4c000");
         ui.weak("下行 PON 校准原始来源为 mtd13 的 UBIFS 卷 ubifs1（/bosa/mmodified_UX3326.bin，288 字节，取 sqnum 最新副本）。");
@@ -1857,4 +1942,40 @@ fn main() -> eframe::Result {
             Ok(Box::new(ed))
         }),
     )
+}
+
+#[cfg(test)]
+mod rootfs_editor_tests {
+    use super::*;
+
+    fn editor() -> Editor {
+        Editor {
+            kind: Kind::Hm2004, model_open: false, factory: Factory::new(),
+            hl202: Hl202::new(), an: An4475::new(), eth_mac: String::new(),
+            gpon_sn: String::new(), gpon_pw: String::new(), wifi_2g4: String::new(),
+            wifi_5g: String::new(), device_sn: "unsaved".into(), label_mac: String::new(),
+            msg: String::new(), src_factory: Some("factory".into()),
+            src_downlink: Some("calibration".into()), gud: Vec::new(), an_pon_aponcal: false,
+        }
+    }
+
+    #[test]
+    fn auto_import_preserves_existing_data_and_failed_import_preserves_firmware() {
+        let expected = b"Synthetic SquashFS test firmware; not a device bitstream.";
+        let image = crate::rootfs::build_test_squashfs(&[("lib/firmware/FTTR_TOP.sbit", expected)]);
+        let missing = crate::rootfs::build_test_squashfs(&[("lib/firmware/.keep", b"placeholder")]);
+        let mut ed = editor();
+        ed.factory.calibration[0] = 0x42;
+        ed.factory.pon_downlink_cal[0] = 0x24;
+        ed.open_auto(&image, "rootfs");
+        assert_eq!(ed.factory.fpga_firmware.as_ref().unwrap().decompress().unwrap(), expected);
+        assert_eq!(ed.device_sn, "unsaved");
+        assert_eq!(ed.factory.calibration[0], 0x42);
+        assert_eq!(ed.factory.pon_downlink_cal[0], 0x24);
+        assert_eq!(ed.src_factory.as_deref(), Some("factory"));
+        assert_eq!(ed.src_downlink.as_deref(), Some("calibration"));
+        ed.open_auto(&missing, "missing");
+        assert!(ed.msg.contains("失败"));
+        assert_eq!(ed.factory.fpga_firmware.unwrap().decompress().unwrap(), expected);
+    }
 }

@@ -12,7 +12,7 @@ use std::io::Read;
 /// Parse a raw H3C factory volume and recover the editable fields.
 /// Auto-detects the 1 MiB compact bundle (magic `H3C-1MiB`) written by
 /// [`Factory::encode_1mib`] versus the real-layout demo image / true backup.
-pub fn parse_factory_volume(data: &[u8]) -> Factory {
+pub fn parse_factory_volume(data: &[u8]) -> Result<Factory, String> {
     if data.starts_with(&COMPACT_MAGIC) {
         return parse_compact_1mib(data);
     }
@@ -46,18 +46,20 @@ pub fn parse_factory_volume(data: &[u8]) -> Factory {
         None => read_downlink_from_layout(data),
     };
 
-    Factory {
+    Ok(Factory {
         device_sn,
         label_mac,
         calibration,
         wifi_eeprom,
         pon_downlink_cal,
         pon_downlink_flags,
-    }
+        fpga_firmware: None,
+    })
 }
 
 /// Parse the 1 MiB compact bundle written by `Factory::encode_1mib`.
-fn parse_compact_1mib(data: &[u8]) -> Factory {
+fn parse_compact_1mib(data: &[u8]) -> Result<Factory, String> {
+    let fpga_firmware = crate::fpga::read_from(data)?;
     let label_mac = read_mac6(data, C_LABEL_MAC_OFFSET).unwrap_or([0u8; 6]);
     let mut device_sn = String::new();
     if let Some(raw) = data.get(C_DEVICE_SN_OFFSET..C_DEVICE_SN_OFFSET + DEVICE_SN_SIZE) {
@@ -72,14 +74,15 @@ fn parse_compact_1mib(data: &[u8]) -> Factory {
         data.get(C_PON_DOWNLINK_FLAGS_OFFSET..C_PON_DOWNLINK_FLAGS_OFFSET + PON_DOWNLINK_FLAGS_SIZE)
             .unwrap_or(&[]),
     );
-    Factory {
+    Ok(Factory {
         device_sn,
         label_mac,
         calibration,
         wifi_eeprom,
         pon_downlink_cal,
         pon_downlink_flags,
-    }
+        fpga_firmware,
+    })
 }
 
 /// Downlink data as written by our own real-layout export (`encode()`).
